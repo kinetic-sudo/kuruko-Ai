@@ -7,6 +7,7 @@ from livekit.agents import AutoSubscribe, JobContext, WorkerOptions, cli, tts
 from livekit.agents.pipeline import VoicePipelineAgent 
 from livekit.agents.llm import ChatContext, ChatMessage
 from livekit.plugins import deepgram, openai, silero
+from livekit import rtc
 from kokoro_onnx import Kokoro
 
 load_dotenv()
@@ -41,17 +42,13 @@ class LocalKokoroTTS(tts.TTS):
         self.kokoro = Kokoro("kokoro-v0_19.onnx", "voices.bin")
         self.voice = "af_sarah"
 
-    def synthesize(
-        self, 
-        text: str,
-        *,
-        conn_options = None
-    ) -> "KokoroChunkedStream":
+    def synthesize(self, text: str, *, conn_options=None) -> "KokoroChunkedStream":
         return KokoroChunkedStream(
             tts_instance=self,
             text_input=text,
             kokoro_model=self.kokoro,
-            voice_id=self.voice
+            voice_id=self.voice,
+            conn_options=conn_options
         )
 
 
@@ -61,10 +58,10 @@ class KokoroChunkedStream(tts.ChunkedStream):
         tts_instance: tts.TTS,
         text_input: str,
         kokoro_model,
-        voice_id: str
+        voice_id: str,
+        conn_options
     ):
-        # Call parent with keyword arguments
-        super().__init__(tts=tts_instance, input_text=text_input)
+        super().__init__(tts=tts_instance, input_text=text_input, conn_options=conn_options)
         self.kokoro_model = kokoro_model
         self.voice_id = voice_id
 
@@ -82,15 +79,15 @@ class KokoroChunkedStream(tts.ChunkedStream):
             # Convert to PCM format
             pcm_data = (samples * 32767).astype(np.int16).tobytes()
             
-            # Create audio frame
-            frame = tts.AudioFrame(
+            # Create audio frame using rtc.AudioFrame
+            frame = rtc.AudioFrame(
                 data=pcm_data,
                 sample_rate=sample_rate,
                 num_channels=1,
                 samples_per_channel=len(samples)
             )
             
-            # Send synthesized audio
+            # Send synthesized audio using the event channel
             audio = tts.SynthesizedAudio(
                 request_id="",
                 segment_id="",
@@ -104,6 +101,7 @@ class KokoroChunkedStream(tts.ChunkedStream):
             import traceback
             traceback.print_exc()
         finally:
+            # Close the event channel
             self._event_ch.close()
 
 # --- LOGIC ---
@@ -165,8 +163,12 @@ async def entrypoint(ctx: JobContext):
 
     agent.start(ctx.room, participant)
     
+    # Give the audio pipeline a moment to fully initialize
+    await asyncio.sleep(0.5)
+    
     print(f"DEBUG: Agent starting conversation with {participant.identity}")
-    await agent.say(hello_message, allow_interruptions=True)
+    # Don't allow interruptions for the initial greeting
+    await agent.say(hello_message, allow_interruptions=False)
 
 if __name__ == "__main__":
     cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint))
